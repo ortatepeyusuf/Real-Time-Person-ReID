@@ -1,2 +1,3 @@
 venv/
 gallery/
+__pycache__/

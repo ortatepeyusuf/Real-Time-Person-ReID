@@ -2,6 +2,8 @@ import cv2
 from OSNet_Extractor import OSNetFeatureExtractor
 from ultralytics import YOLO
 import os
+import faiss
+import numpy as np
 
 
 class Test:
@@ -12,28 +14,65 @@ class Test:
             pretrained=False)
 
         self.model = YOLO("models/yolov8n.pt")
+        self.cap = cv2.VideoCapture(0)
+        self.extracted_feature_dim=512
+        self.quantizer=faiss.IndexFlatL2(self.extracted_feature_dim)
+        self.IndexIVFPQ=faiss.IndexIVFPQ(self.quantizer,self.extracted_feature_dim,100,16,8)
+        self.IndexIVFPQ.nprobe=10
 
-    def save_new_person(self, folder_path, person_id, cropped_image):
-        new_id = f"ID{person_id}"
+    
+    def calibration(self):
+        calibration_data_set=[]
+        similarity_threshold=0.15
+        print('calibration_started')
+        while True:
+            ret,frame=self.cap.read()
+            if not ret:
+                continue
 
-        id_folder = os.path.join(folder_path, new_id)
-        os.makedirs(id_folder, exist_ok=True)
-        image_path = os.path.join(id_folder, f"{new_id}.jpg")
-        success = cv2.imwrite(image_path, cropped_image)
-        return new_id
+            pred=self.model.predict(frame)[0]
+            if len(pred.boxes.data.tolist()):
+                for box in pred.boxes.data.tolist():
+                    x1,y1,x2,y2,_,_=box
+                    cropped_image=frame[int(y1):int(y2),int(x1):int(x2)]
+                    cropped_image_features=self.extractor.extract(cropped_image,'BGR')
+                    is_similar=False
+
+                    if len(calibration_data_set)>0:
+                        for saved_feature in calibration_data_set:
+                            distance=np.linalg.norm(cropped_image_features-saved_feature)
+                            if distance<similarity_threshold:
+                                is_similar=True
+                                continue
+                    if not is_similar:
+                        calibration_data_set.append(cropped_image_features)
+
+            cv2.imshow('Calibration, press q for quit.',frame)
+            if cv2.waitKey(1) and len(calibration_data_set)==256:
+                print('calibration end..')
+                break
+        cv2.destroyAllWindows()
+        if not (self.IndexIVFPQ.is_trained):
+            self.IndexIVFPQ.train(np.array(calibration_data_set))
+        self.IndexIVFPQ.add(np.array(calibration_data_set))
+
+    
 
     def main(self):
-        cap = cv2.VideoCapture(0)
-        id = 0
+        self.calibration()
+        #id = 0
         threshold = 0.5
-        folder_path = "C:/Users/Yusuf/Desktop/Re-ID/gallery/"
-        os.makedirs(folder_path, exist_ok=True)
 
         while True:
-            ret, frame = cap.read()
+            ret, frame = self.cap.read()
+            if not ret:
+                continue
+            
 
             result = self.model.predict(frame)[0]
             boxes = result.boxes.data.tolist()
+            best_score=float('inf')
+            best_id=None
 
             if len(boxes) != 0:
                 for box in boxes:
@@ -43,72 +82,38 @@ class Test:
                     y1 = int(y1)
                     x2 = int(x2)
                     y2 = int(y2)
+                    box_width=x2-x1
+                    box_height=y2-y1
+                    if box_width<50 or box_height<50:
+                        continue
+
+
 
                     cropped_image = frame[y1:y2, x1:x2]
 
 
                     cv2.rectangle(
-                        frame,(x1, y1),(x2, y2),(0, 0, 255),2)
+                    frame,(x1, y1),(x2, y2),(0, 0, 255),2)
+                    extracted_image=self.extractor.extract(cropped_image,'BGR')
+                    extracted_image=np.array(extracted_image,dtype='float32')
 
-                    if len(os.listdir(folder_path)) == 0:
-                        image_id = self.save_new_person(folder_path, id, cropped_image)
-                        id += 1
+                    if len(extracted_image.shape) == 1:
+                        extracted_image = np.expand_dims(extracted_image, axis=0)
+                    
 
-                        text = f"id:{image_id}, score:{conf:.2f}"
-
+                    D,I=self.IndexIVFPQ.search(extracted_image,k=3)
+                    best_score = D[0][0]
+                    best_id = I[0][0]
+                    
+                    if best_score<threshold:
+                        text = f"id:{best_id}, score:{conf:.2f}"
                         cv2.putText(frame,text,(x1, y1 - 10),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0, 0, 255),2,cv2.LINE_AA)
-
-                    else:
-                        cropped_feature = self.extractor.extract(cropped_image, "BGR")
-
-                        is_find = False
-                        best_score = -1
-                        best_id = None
-
-                        for person_id in os.listdir(folder_path):
-                            person_folder = os.path.join(folder_path, person_id)
-                            if not os.path.isdir(person_folder):
-                                continue
-
-                            for image_file in os.listdir(person_folder):
-                                if not image_file.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
-                                    continue
-
-                                image_path = os.path.join(person_folder, image_file)
-
-                                gallery_image = cv2.imread(image_path)
-
-                                if gallery_image is None:
-                                    continue
-
-                                gallery_feature = self.extractor.extract(gallery_image, "BGR")
-
-                                score = self.extractor.similarity(cropped_feature,gallery_feature)
-
-                                if score > best_score:
-                                    best_score = score
-                                    best_id = person_id
-
-                        if best_score > threshold:
-                            text = f"id:{best_id}, score:{best_score:.2f}"
-                            is_find = True
-
-                            cv2.putText(frame,text,(x1, y1 - 10),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0, 0, 255),2,cv2.LINE_AA)
-
-                        else:
-                            image_id = self.save_new_person(folder_path, id, cropped_image)
-                            id += 1
-
-                            text = f"id:{image_id}, score:new"
-                            cv2.putText(frame,text,(x1, y1 - 10),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0, 0, 255),2,cv2.LINE_AA)
-
-            cv2.imshow("Frame", frame)
-
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            cv2.imshow('frame',frame)
+            if cv2.waitKey(1) & 0xFF==ord('q'):
                 break
-
         cv2.destroyAllWindows()
-        cap.release()
+        self.cap.release()
+
 
 
 if __name__ == "__main__":
