@@ -12,17 +12,45 @@ class RetinaNetDetector():
         self.preproc=None
         self.threshold=threshold
         self.build_model()
+    
         
     def build_model(self):
         self.weights=RetinaNet_ResNet50_FPN_Weights.DEFAULT
         self.model=retinanet_resnet50_fpn(weights=  self.weights).to(self.device).eval()
         self.preproc=self.weights.transforms()
+        self.model_pruning()
+
+    
+    def model_pruning(self):
+        old_cls_head=self.model.head.classification_head.cls_logits
+        number_of_classes=91
+        number_of_anchors=9
+        target_coco_index=1
+        channels=[]
+
+        for i in range(number_of_anchors):
+            index=target_coco_index+(i*number_of_classes)
+            channels.append(index)
+        choosen_weights=old_cls_head.weight[channels].clone()
+        choosen_biases=old_cls_head.bias[channels].clone()
+        new_head=torch.nn.Conv2d(in_channels=old_cls_head.in_channels,
+                                 out_channels=number_of_anchors*1,
+                                 kernel_size=3,
+                                 stride=1,
+                                 padding=1).to(device=self.device)
+        
+        with torch.no_grad():
+            new_head.weight.copy_(choosen_weights)
+            new_head.bias.copy_(choosen_biases)
+        self.model.head.classification_head.cls_logits=new_head
+        self.model.head.classification_head.num_classes=1
+
     
     def input_transform(self,input) ->torch.Tensor:
         if  isinstance(input,np.ndarray):
-            return torch.from_numpy(input)
+            return torch.from_numpy(input,).to(device=self.device)
         elif isinstance(input,torch.Tensor):
-            return input
+            return input.to(device=self.device)
         else:
             raise TypeError(f"Input image must be a NumPy array or torch.Tensor but received{type(input)}")
     
@@ -60,10 +88,3 @@ class RetinaNetDetector():
         
     def __call__(self,input):
         return self.main(input)
-
-
-
-
-    
-    
-

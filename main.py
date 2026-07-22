@@ -78,5 +78,5 @@ class Test:
 
 if __name__ == "__main__":
     test = Test("models/osnet_x1_0_imagenet.pth",0.5)
-    print(test.model.get_model_info())
+    print(test.model.model.head.classification_head.cls_logits.weight.shape)
     test.main()
