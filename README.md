@@ -95,6 +95,8 @@ For every detected crop:
 ├── OSNet_Extractor.py      # OSNet loading and feature extraction
 ├── models/
 │   └── osnet_x1_0_imagenet.pth
+├── Dockerfile              # Container image definition
+├── .dockerignore           # Files excluded from the container build context
 └── README.md
 ```
 
@@ -110,6 +112,52 @@ For every detected crop:
 - Pillow
 - A webcam
 - Optional: a CUDA-compatible GPU
+
+## Run with Docker
+
+Prebuilt Docker images are available on Docker Hub:
+
+- `ortatepeyusuf/reid:cpu` for CPU-only inference;
+- `ortatepeyusuf/reid:gpu` for NVIDIA GPU inference.
+
+The commands below expose the host webcam (`/dev/video0`) to the container and forward the host X11 display so that the OpenCV preview window is visible. They are intended for a Linux desktop session with Docker installed.
+
+### CPU image
+
+Pull and run the CPU image:
+
+```bash
+docker pull ortatepeyusuf/reid:cpu
+
+docker run -it --rm \
+  --device=/dev/video0:/dev/video0 \
+  --net=host \
+  -e DISPLAY=$DISPLAY \
+  -v /tmp/.X11-unix:/tmp/.X11-unix \
+  ortatepeyusuf/reid:cpu
+```
+
+### GPU image
+
+For the GPU image, install the NVIDIA driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the host first. Then pull and run the image:
+
+```bash
+docker pull ortatepeyusuf/reid:gpu
+
+docker run -it --rm \
+  --gpus all \
+  --device=/dev/video0:/dev/video0 \
+  --net=host \
+  -e DISPLAY=$DISPLAY \
+  -v /tmp/.X11-unix:/tmp/.X11-unix \
+  ortatepeyusuf/reid:gpu
+```
+
+Press `q` in the OpenCV preview window to stop the application. If the window cannot connect to the display, allow the container's root user to access the X server before running either command:
+
+```bash
+xhost +SI:localuser:root
+```
 
 ## References
 
