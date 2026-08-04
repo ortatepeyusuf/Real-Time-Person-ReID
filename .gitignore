@@ -2,3 +2,5 @@ venv/
 gallery/
 __pycache__/
 .dockerignore
+.env
+models/

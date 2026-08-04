@@ -1,0 +1,17 @@
+services:
+  main:
+    build:
+      context: .
+    image: ortatepeyusuf/reid:gpu
+    env_file:
+      - .env
+    network_mode: host
+    gpus: all
+    devices:
+      - /dev/video0:/dev/video0
+    environment:
+      DISPLAY: ${DISPLAY}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    stdin_open: true
+    tty: true
