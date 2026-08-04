@@ -1,40 +1,58 @@
-# Real-Time Person Re-Identification with OSNet and FAISS
+# Real-Time Person Re-Identification with OSNet, FAISS, and Kalman Filtering
 
-A webcam-based person re-identification prototype that combines **RetinaNet** for object detection, **OSNet** for appearance feature extraction, and **FAISS** for fast similarity search and identity assignment.
+A real-time, webcam-based person re-identification prototype that combines **RetinaNet** for person detection, **OSNet** for appearance feature extraction, **FAISS** for identity matching, and a **Kalman filter** for short-term bounding-box prediction when a detection is temporarily missed.
 
-The system processes each camera frame, filters detections using a configurable confidence threshold, extracts a 512-dimensional embedding from every accepted detection crop, and compares it with an in-memory gallery. If the best similarity score is below the Re-ID threshold, a new identity is created; otherwise, the closest existing identity is reused.
+The application captures frames from a webcam, detects a person, extracts a normalized 512-dimensional appearance embedding, and searches an in-memory FAISS gallery. A new identity is created when no sufficiently similar embedding exists; otherwise, the closest stored identity is reused. To reduce interruptions caused by brief detection losses, the Kalman filter can estimate the target's bounding box for up to three consecutive frames.
 
-## Pipeline
+## Features
+
+- Real-time webcam input with OpenCV
+- Person detection with a pretrained RetinaNet ResNet-50-FPN model
+- RetinaNet classification head reduced to the COCO `person` class
+- Configurable detection and identity-similarity thresholds
+- 512-dimensional OSNet appearance embeddings
+- L2-normalized feature vectors and cosine-similarity matching with FAISS
+- In-memory identity assignment
+- Constant-velocity Kalman filtering for short-term bounding-box prediction
+- Automatic CUDA usage when PyTorch detects a compatible GPU
+- Reproducible container setup with Dockerfile and Docker Compose
+- Linux webcam and X11 forwarding support from containers
+
+## Processing Pipeline
 
 ```text
 Webcam frame
-    -> RetinaNet detection
-    -> Confidence-based prediction filtering
-    -> Bounding-box crop
+    -> RetinaNet person detection
+    -> Detection found?
+       -> Yes: update the Kalman filter with (cx, cy, width, height)
+       -> No: predict the bounding box for up to three consecutive frames
+    -> Crop the detected or predicted region
     -> OSNet preprocessing and feature extraction
     -> L2-normalized 512-D embedding
     -> FAISS nearest-neighbor search
-    -> Existing identity or new identity
-    -> Inference time and FPS calculation
-    -> Annotated video frame
+    -> Reuse an identity or create a new one
+    -> Draw the bounding box, identity, and detection score
+    -> Display the processed frame
 ```
+
+The current real-time loop tracks one target at a time and uses the first accepted detection returned for a frame. It is not a multi-object tracker.
 
 ## Main Components
 
 ### RetinaNet detector
 
-`model.py` provides a reusable `RetinaNetDetector` class built around TorchVision's pretrained RetinaNet with a ResNet-50-FPN backbone. The detector:
+`model.py` provides the `RetinaNetDetector` class. It loads TorchVision's pretrained RetinaNet model with a ResNet-50-FPN backbone and retains the pretrained classifier channels associated with the COCO person class.
 
-- automatically selects CUDA when available and otherwise uses the CPU;
-- accepts both NumPy arrays and PyTorch tensors;
+The detector:
+
+- selects CUDA when available and otherwise uses the CPU;
+- accepts NumPy arrays and PyTorch tensors;
 - applies the preprocessing associated with the default pretrained weights;
 - performs inference without gradient tracking;
-- filters predictions using a configurable confidence threshold;
-- returns bounding boxes, class labels, and confidence scores;
-- measures model inference time and estimated FPS; and
-- provides basic model information such as its name, backbone, and parameter count.
+- removes predictions below the configured detection threshold; and
+- reports detector-only inference time and estimated FPS.
 
-The filtered prediction result has the following structure:
+The filtered output has the following structure:
 
 ```python
 {
@@ -44,19 +62,35 @@ The filtered prediction result has the following structure:
 }
 ```
 
-Each bounding box uses the `[x1, y1, x2, y2]` format. The box, label, and score at the same index belong to the same detection.
-
-The detector also returns runtime measurements:
+Each bounding box uses the `[x1, y1, x2, y2]` format. Inference measurements are returned alongside the predictions:
 
 ```python
 predictions, (inference_time, fps) = detector.predict(image)
 ```
 
-`inference_time` is measured in seconds, while `fps` is calculated as `1 / inference_time`. This represents detector-only performance and does not include camera capture, OSNet inference, FAISS search, or visualization.
+The reported FPS covers RetinaNet inference only. Camera capture, Kalman filtering, OSNet inference, FAISS search, and visualization are not included.
+
+### Kalman filter
+
+`KalmanFilter.py` implements a linear Kalman filter using NumPy. The application represents a tracked bounding box with an eight-element state vector:
+
+```text
+X = [cx, cy, width, height, vx, vy, vwidth, vheight]^T
+```
+
+The detector supplies the four-element measurement vector:
+
+```text
+Z = [cx, cy, width, height]^T
+```
+
+When a detection is available, the filter first predicts the next state and then corrects it with the new measurement. When a detection is missed, it performs prediction only. The constant-velocity transition model uses `elapsed_time` to update position and bounding-box size from their corresponding rates of change.
+
+In `main.py`, Kalman predictions are used for a maximum of three consecutive missed frames. Detected boxes are drawn in red, while predicted boxes are drawn in green.
 
 ### OSNet feature extractor
 
-`OSNet_Extractor.py` builds an `osnet_x1_0` model through `torchreid` and can load a local checkpoint. Each crop is:
+`OSNet_Extractor.py` builds an `osnet_x1_0` model with `torchreid` and loads the checkpoint specified by `EXTRACTOR_PATH`. Each person crop is:
 
 1. converted from BGR to RGB;
 2. resized to `256 x 128` pixels;
@@ -64,100 +98,174 @@ predictions, (inference_time, fps) = detector.predict(image)
 4. normalized with ImageNet mean and standard deviation; and
 5. passed through OSNet in evaluation mode.
 
-The resulting 512-dimensional feature vector is L2-normalized before matching. The extractor supports both single-image and batch inference and accepts either NumPy arrays or PIL images.
+The resulting feature vector is L2-normalized before matching. The extractor supports single-image and batch inference and accepts NumPy arrays or PIL images.
 
 ### FAISS identity gallery
 
-The gallery is implemented as:
+The in-memory gallery uses an exact inner-product index wrapped with explicit integer IDs:
 
 ```python
-faiss.IndexIDMap(faiss.IndexFlatIP(512))
+faiss.IndexIDMap(faiss.IndexFlatIP(EXTRACTED_DIM))
 ```
 
-`IndexFlatIP` performs exact inner-product search, while `IndexIDMap` associates each stored embedding with an explicit integer identity. Because the embeddings are L2-normalized, their inner product is equivalent to cosine similarity:
+Because OSNet embeddings are L2-normalized, the inner product is equivalent to cosine similarity:
 
 ```text
 cosine_similarity(q, g) = q . g
 ```
 
-For every detected crop:
+Identity assignment follows these rules:
 
-- an empty gallery creates `id0`;
-- a best similarity below `0.7` creates a new identity; and
-- a best similarity equal to or above `0.7` reuses the returned FAISS identity.
+- the first embedding creates `id0`;
+- a best score below `SIMILARITY_THRESHOLD` creates a new identity; and
+- a best score equal to or above the threshold reuses the matching FAISS identity.
+
+The gallery is stored only in memory and is reset whenever the application restarts.
 
 ## Project Structure
 
 ```text
 .
-├── main.py                 # Webcam loop, Re-ID matching, and visualization
-├── model.py                # RetinaNetDetector implementation
-├── OSNet_Extractor.py      # OSNet loading and feature extraction
+├── main.py                         # Webcam loop and pipeline orchestration
+├── model.py                        # RetinaNet person detector
+├── OSNet_Extractor.py              # OSNet loading and feature extraction
+├── KalmanFilter.py                 # Bounding-box prediction and correction
 ├── models/
-│   └── osnet_x1_0_imagenet.pth
-├── Dockerfile              # Container image definition
-├── .dockerignore           # Files excluded from the container build context
+│   ├── osnet_x1_0_imagenet.pth     # OSNet checkpoint                 
+├── requirements.txt                # Python dependencies
+├── Dockerfile                      # Application image definition
+├── compose.yaml                    # GPU, webcam, environment, and X11 setup
+├── .gitignore
 └── README.md
 ```
 
+## Configuration
+
+The application reads its runtime configuration from environment variables. Create a `.env` file in the project root:
+
+```dotenv
+EXTRACTOR_PATH=/app/models/osnet_x1_0_imagenet.pth
+EXTRACTED_DIM=512
+THRESHOLD=0.7
+SIMILARITY_THRESHOLD=0.7
+```
+
+| Variable | Purpose | Typical value |
+| --- | --- | --- |
+| `EXTRACTOR_PATH` | Path to the OSNet checkpoint | `/app/models/osnet_x1_0_imagenet.pth` in Docker |
+| `EXTRACTED_DIM` | OSNet embedding size used to create the FAISS index | `512` |
+| `THRESHOLD` | Minimum RetinaNet confidence accepted as a detection | `0.7` |
+| `SIMILARITY_THRESHOLD` | Minimum similarity required to reuse an existing identity | `0.7` |
+
+The `.env` file is ignored by Git. For a native Python run, change `EXTRACTOR_PATH` to the host path of the checkpoint, for example `./models/osnet_x1_0_imagenet.pth`.
+
 ## Requirements
 
-- Python 3.9 or later
-- PyTorch
-- TorchVision
-- Torchreid / deep-person-reid
-- FAISS
-- OpenCV
-- NumPy
-- Pillow
-- A webcam
-- Optional: a CUDA-compatible GPU
+- Linux desktop session with X11 for the OpenCV preview window
+- A webcam available as `/dev/video0`
+- Docker with the Compose plugin, or Python with the packages in `requirements.txt`
+- Optional for GPU execution: an NVIDIA GPU, a compatible NVIDIA driver, and NVIDIA Container Toolkit
 
-## Run with Docker
+## Run with Docker Compose
 
-Prebuilt Docker images are available on Docker Hub:
+The included `compose.yaml` builds the local `Dockerfile`, tags the result as `ortatepeyusuf/reid:gpu`, loads `.env`, exposes `/dev/video0`, forwards the X11 socket, enables an interactive terminal, uses host networking, and requests access to all available NVIDIA GPUs.
 
-- `ortatepeyusuf/reid:cpu` for CPU-only inference;
-- `ortatepeyusuf/reid:gpu` for NVIDIA GPU inference.
+Because the Compose configuration includes `gpus: all`, NVIDIA Container Toolkit must be installed and configured on the host.
 
-The commands below expose the host webcam (`/dev/video0`) to the container and forward the host X11 display so that the OpenCV preview window is visible. They are intended for a Linux desktop session with Docker installed.
+1. Clone the repository and enter its directory:
 
-### CPU image
+   ```bash
+   git clone https://github.com/ortatepeyusuf/Real-Time-Person-ReID.git
+   cd Real-Time-Person-ReID
+   ```
 
-Pull and run the CPU image:
+2. Create the `.env` file shown in the [Configuration](#configuration) section.
+
+3. Allow the container's root user to connect to the local X server:
+
+   ```bash
+   xhost +SI:localuser:root
+   ```
+
+4. Build the image and start the application:
+
+   ```bash
+   docker compose up --build
+   ```
+
+5. Press `q` in the OpenCV window to exit. Stop and remove the Compose resources with:
+
+   ```bash
+   docker compose down
+   ```
+
+Afterward, the temporary X server permission can be revoked:
+
+```bash
+xhost -SI:localuser:root
+```
+
+## Run with Prebuilt Docker Images
+
+Prebuilt images are available on Docker Hub:
+
+- `ortatepeyusuf/reid:cpu` for CPU-only inference
+- `ortatepeyusuf/reid:gpu` for NVIDIA GPU inference
+
+Both commands require the `.env` file described above.
+
+### CPU
 
 ```bash
 docker pull ortatepeyusuf/reid:cpu
 
 docker run -it --rm \
+  --env-file .env \
   --device=/dev/video0:/dev/video0 \
-  --net=host \
-  -e DISPLAY=$DISPLAY \
+  --network=host \
+  -e DISPLAY="$DISPLAY" \
   -v /tmp/.X11-unix:/tmp/.X11-unix \
   ortatepeyusuf/reid:cpu
 ```
 
-### GPU image
-
-For the GPU image, install the NVIDIA driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the host first. Then pull and run the image:
+### NVIDIA GPU
 
 ```bash
 docker pull ortatepeyusuf/reid:gpu
 
 docker run -it --rm \
   --gpus all \
+  --env-file .env \
   --device=/dev/video0:/dev/video0 \
-  --net=host \
-  -e DISPLAY=$DISPLAY \
+  --network=host \
+  -e DISPLAY="$DISPLAY" \
   -v /tmp/.X11-unix:/tmp/.X11-unix \
   ortatepeyusuf/reid:gpu
 ```
 
-Press `q` in the OpenCV preview window to stop the application. If the window cannot connect to the display, allow the container's root user to access the X server before running either command:
+## Run Locally
+
+Create and activate a virtual environment, then install the dependencies:
 
 ```bash
-xhost +SI:localuser:root
+python3 -m venv venv
+source venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
 ```
+
+Export the variables using host-accessible paths and start the application:
+
+```bash
+export EXTRACTOR_PATH="./models/osnet_x1_0_imagenet.pth"
+export EXTRACTED_DIM="512"
+export THRESHOLD="0.7"
+export SIMILARITY_THRESHOLD="0.7"
+python3 main.py
+```
+
+Press `q` in the preview window to stop the application.
+
 
 ## References
 
@@ -165,3 +273,4 @@ xhost +SI:localuser:root
 2. [Omni-Scale Feature Learning for Person Re-Identification](https://arxiv.org/abs/1905.00953)
 3. [FAISS](https://github.com/facebookresearch/faiss)
 4. [TorchVision RetinaNet](https://pytorch.org/vision/stable/models/retinanet.html)
+5. [Docker Compose](https://docs.docker.com/compose/)
